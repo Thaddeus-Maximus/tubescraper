@@ -1,0 +1,7 @@
+config.py
+sources.json
+library_state.json
+__pycache__/
+*.pyc
+*.part
+*.ytdl

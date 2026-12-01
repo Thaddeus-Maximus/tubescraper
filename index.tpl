@@ -234,9 +234,53 @@ table.data tr.excluded td:not(:first-child) { opacity: 0.4; }
 }
 .toast.show { opacity: 1; }
 
+/* Navigation between the download page and the library */
+.tabs { display: flex; gap: 4px; }
+.tabs a {
+    color: var(--muted);
+    text-decoration: none;
+    font-size: 0.85rem;
+    padding: 6px 10px;
+    border-radius: 6px;
+    white-space: nowrap;
+}
+.tabs a:hover { color: var(--text); }
+.tabs a.active { color: var(--text); background: var(--surface-2); }
+
+/* Auto-download sources */
+select {
+    font: inherit;
+    color: var(--text);
+    background: var(--bg);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 8px 10px;
+}
+select:focus { outline: 2px solid var(--accent); outline-offset: -1px; border-color: transparent; }
+.source-form {
+    display: grid;
+    grid-template-columns: 2fr 1fr 1fr 130px auto;
+    gap: 8px;
+    margin-top: 16px;
+}
+.source-form input, .source-form select { min-width: 0; }
+td.center { text-align: center; }
+td.center input { vertical-align: middle; }
+.trunc {
+    display: block;
+    max-width: 24rem;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+a.url { color: var(--info); text-decoration: none; }
+a.url:hover { text-decoration: underline; }
+
 @media (max-width: 700px) {
     header { flex-direction: column; align-items: stretch; }
     .preview-grid { grid-template-columns: 1fr; }
+    .source-form { grid-template-columns: 1fr; }
+    .trunc { max-width: 12rem; }
 }
 </style>
 </head>
@@ -246,6 +290,10 @@ table.data tr.excluded td:not(:first-child) { opacity: 0.4; }
 
 <header>
     <h1>tube<span>scraper</span></h1>
+    <nav class="tabs">
+        <a class="active" href="{{base_url}}">Downloads</a>
+        <a href="{{base_url}}library">Library</a>
+    </nav>
     <form id="url_form">
         <input id="url" name="url" type="text" placeholder="Paste a YouTube video or playlist URL" autocomplete="off">
         <button id="fetch_btn" type="submit">Fetch</button>
@@ -333,6 +381,42 @@ table.data tr.excluded td:not(:first-child) { opacity: 0.4; }
             <tbody id="jobs_body"></tbody>
         </table>
     </div>
+</section>
+
+<section class="card">
+    <div class="card-head">
+        <h2>Auto-download</h2>
+        <div class="counts" id="sync_counts"></div>
+        <div class="spacer"></div>
+        <button class="ghost" id="sync_btn" type="button">Check now</button>
+    </div>
+    <p class="notice" id="sync_notice" hidden></p>
+    <div class="table-wrap">
+        <table class="data">
+            <thead>
+                <tr>
+                    <th class="center" title="Enabled">On</th>
+                    <th>Name</th>
+                    <th>Type</th>
+                    <th>URL</th>
+                    <th class="num">Last check</th>
+                    <th></th>
+                </tr>
+            </thead>
+            <tbody id="sources_body"></tbody>
+        </table>
+    </div>
+    <form id="source_form" class="source-form">
+        <input name="url" type="text" placeholder="YouTube channel / playlist URL or podcast RSS feed" required autocomplete="off">
+        <input name="artist" type="text" placeholder="Artist / podcast name" required autocomplete="off">
+        <input name="album" type="text" placeholder="Album (optional)" autocomplete="off">
+        <select name="type" title="Source type">
+            <option value="auto">Auto-detect</option>
+            <option value="youtube">YouTube</option>
+            <option value="podcast">Podcast / RSS</option>
+        </select>
+        <button type="submit">Add source</button>
+    </form>
 </section>
 
 </div>
@@ -581,6 +665,147 @@ async function poll() {
     pollTimer = setTimeout(poll, active ? 1000 : 10000);
 }
 
+/* ---------- Auto-download sources ---------- */
+
+let SOURCES = [];
+let SOURCE_STATUS = {};
+let syncWasRunning = false;
+let syncTimer = null;
+
+function ago(iso) {
+    if (!iso) return 'never';
+    const t = Date.parse(iso);
+    if (isNaN(t)) return 'never';
+    const s = Math.max(0, (Date.now() - t) / 1000);
+    if (s < 45) return 'just now';
+    if (s < 90) return '1 min ago';
+    if (s < 3600) return Math.round(s / 60) + ' min ago';
+    if (s < 7200) return '1 hour ago';
+    if (s < 86400) return Math.round(s / 3600) + ' hours ago';
+    return Math.round(s / 86400) + ' days ago';
+}
+
+function renderSources() {
+    const body = $('sources_body');
+    body.replaceChildren();
+    if (!SOURCES.length) {
+        body.append(el('tr', {}, el('td', { class: 'empty', colSpan: 6 },
+            'No sources yet — add a YouTube channel or podcast feed below')));
+        return;
+    }
+    for (const s of SOURCES) {
+        const st = SOURCE_STATUS[s.id] || {};
+        const cb = el('input', { type: 'checkbox', checked: s.enabled !== false, title: 'Enabled' });
+        cb.addEventListener('change', () => toggleSource(s.id, cb.checked));
+        const last = el('td', { class: 'num' }, ago(st.last_run),
+            st.last_status === 'error'
+                ? el('div', { class: 'sub', style: 'color: var(--err)', title: st.last_error || '' }, 'error')
+                : (st.last_new ? el('div', { class: 'sub' }, `+${st.last_new} new`) : ''));
+        body.append(el('tr', {},
+            el('td', { class: 'center' }, cb),
+            el('td', {}, s.artist, el('div', { class: 'sub' }, s.album || s.artist)),
+            el('td', {}, el('span', { class: 'pill ' + (s.type === 'podcast' ? 'probing' : 'downloading') }, s.type)),
+            el('td', {}, el('a', { class: 'url trunc', href: s.url, target: '_blank', rel: 'noreferrer', title: s.url }, s.url)),
+            last,
+            el('td', { class: 'num' }, el('button', {
+                class: 'ghost small', type: 'button', onclick: () => removeSource(s.id)
+            }, 'Remove'))));
+    }
+}
+
+async function loadSources() {
+    try {
+        const r = await fetch(api('api/sources'));
+        const d = await r.json();
+        SOURCES = d.sources || [];
+        SOURCE_STATUS = d.status || {};
+        renderSources();
+    } catch (e) {
+        console.error('could not load sources', e);
+    }
+}
+
+async function toggleSource(id, enabled) {
+    const fd = new FormData();
+    fd.append('enabled', enabled ? '1' : '0');
+    try {
+        await postForm(`api/sources/${encodeURIComponent(id)}/toggle`, fd);
+        toast(enabled ? 'Source enabled' : 'Source disabled');
+    } catch (e) {
+        toast('Error: ' + e.message);
+    }
+    loadSources();
+}
+
+async function removeSource(id) {
+    if (!confirm('Remove this source? Already downloaded files stay in the library.')) return;
+    try {
+        await postForm(`api/sources/${encodeURIComponent(id)}/delete`, new FormData());
+        toast('Source removed');
+    } catch (e) {
+        toast('Error: ' + e.message);
+    }
+    loadSources();
+}
+
+function renderSync(s, lastCheck) {
+    const note = $('sync_notice');
+    const counts = $('sync_counts');
+    counts.replaceChildren();
+    $('sync_btn').disabled = !!s.running;
+
+    if (s.running) {
+        note.hidden = false;
+        note.classList.remove('error');
+        note.textContent = 'Checking sources…';
+        counts.append(el('span', { class: 'pill downloading' }, 'checking'));
+        return;
+    }
+
+    note.hidden = false;
+    note.classList.remove('error');
+    const failed = Object.values(s.results || {}).filter(r => r.status === 'error').length;
+    let text = `Last check: ${ago(lastCheck || s.finished)}`;
+    if (s.error) {
+        note.classList.add('error');
+        text = 'Last check failed: ' + s.error;
+    } else if (s.finished) {
+        text += (s.new ? ` · ${s.queued} new download${s.queued === 1 ? '' : 's'} queued`
+                       : ' · nothing new');
+    }
+    note.textContent = text;
+    if (failed) counts.append(el('span', { class: 'pill failed' }, `${failed} failed`));
+    else if (s.finished) counts.append(el('span', { class: 'pill done' }, 'ok'));
+}
+
+async function pollSync() {
+    clearTimeout(syncTimer);
+    let running = false;
+    try {
+        const r = await fetch(api('api/sync'));
+        const d = await r.json();
+        const s = d.sync || {};
+        running = !!s.running;
+        renderSync(s, d.last_check);
+        if (syncWasRunning && !running) loadSources();
+        syncWasRunning = running;
+    } catch (e) {
+        console.error('sync poll failed', e);
+    }
+    syncTimer = setTimeout(pollSync, running ? 1500 : 20000);
+}
+
+async function startSync() {
+    $('sync_btn').disabled = true;
+    try {
+        const res = await postForm('api/sync', new FormData());
+        toast(res.started ? 'Checking sources…' : 'A check is already running');
+    } catch (e) {
+        toast('Error: ' + e.message);
+    }
+    pollSync();
+}
+
 /* ---------- Wiring ---------- */
 
 function init() {
@@ -629,6 +854,23 @@ function init() {
     });
 
     $('retry_all_btn').addEventListener('click', () => retry('retry_failed'));
+
+    $('sync_btn').addEventListener('click', startSync);
+
+    $('source_form').addEventListener('submit', async e => {
+        e.preventDefault();
+        try {
+            await postForm('api/sources/add', new FormData(e.target));
+            toast('Source added');
+            e.target.reset();
+            loadSources();
+        } catch (err) {
+            toast('Error: ' + err.message);
+        }
+    });
+
+    loadSources();
+    pollSync();
 
     if (INIT_URL) fetchInfo(INIT_URL);
     poll();

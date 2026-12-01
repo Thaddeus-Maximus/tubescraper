@@ -1,0 +1,22 @@
+[
+  {
+    "id": "no-boilerplate",
+    "type": "youtube",
+    "url": "https://www.youtube.com/@NoBoilerplate/videos",
+    "artist": "No Boilerplate",
+    "album": "No Boilerplate",
+    "genre": "unspecified",
+    "limit": 20,
+    "enabled": true
+  },
+  {
+    "id": "example-podcast",
+    "type": "podcast",
+    "url": "https://example.com/feed.xml",
+    "artist": "Example Podcast",
+    "album": "Example Podcast",
+    "genre": "podcast",
+    "limit": 50,
+    "enabled": true
+  }
+]
