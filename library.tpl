@@ -251,7 +251,7 @@ function render(artists) {
     let total = 0;
 
     for (const artist of artists) {
-        const details = el('details', { class: 'artist', open: true });
+        const details = el('details', { class: 'artist' });
         const artistPath = artist.name === 'Unsorted' ? '' : artist.name;
         const artistSummary = el('summary', {}, el('span', { class: 'name' }, artist.name));
         if (artistPath) {
@@ -265,7 +265,7 @@ function render(artists) {
         const body = el('div', { class: 'artist-body' });
         for (const album of artist.albums) {
             total += album.tracks.length;
-            const ad = el('details', { class: 'album', open: true });
+            const ad = el('details', { class: 'album' });
             const albumPath = artist.name === 'Unsorted' ? '' : (artist.name + '/' + album.name);
             const summary = el('summary', {},
                 el('span', { class: 'caret' }, '▸'),
