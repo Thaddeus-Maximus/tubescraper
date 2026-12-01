@@ -100,7 +100,7 @@ def _guess_ext(url):
     return '.' + m.group(1).lower() if m else '.mp3'
 
 
-def _http_download(url, dest, report, attempt):
+def _http_download(url, dest, report, attempt, check_control):
     part = dest + '.part'
     with requests.get(url, stream=True, timeout=(20, 120),
                       headers={'User-Agent': UA}) as r:
@@ -111,6 +111,7 @@ def _http_download(url, dest, report, attempt):
         last = 0.0
         with open(part, 'wb') as f:
             for chunk in r.iter_content(256 * 1024):
+                check_control()
                 if not chunk:
                     continue
                 f.write(chunk)
@@ -126,15 +127,23 @@ def _http_download(url, dest, report, attempt):
     os.replace(part, dest)
 
 
-def _download_direct(url, vid, report):
+def _download_direct(url, vid, report, check_control):
     """Download a direct media URL (podcast enclosure) into the library root."""
     dest = os.path.join(library_location, vid + _guess_ext(url))
     attempts = 0
     while attempts < 5:
         try:
+            check_control()
             print("Direct download attempt %d: %s" % (attempts, url))
-            _http_download(url, dest, report, attempts)
+            _http_download(url, dest, report, attempts, check_control)
             return dest
+        except (Cancelled, Paused):
+            for leftover in (dest, dest + '.part'):
+                try:
+                    os.remove(leftover)
+                except OSError:
+                    pass
+            raise
         except Exception as e:
             print("Direct download failed: %r" % e)
             attempts += 1
@@ -143,13 +152,15 @@ def _download_direct(url, vid, report):
                     os.remove(leftover)
                 except OSError:
                     pass
-            report(status='retrying', attempt=attempts + 1, error=str(e))
+            err = str(e) or repr(e)
+            report(status='retrying', attempt=attempts + 1, error=err)
             time.sleep(5 * attempts)
-    report(status='failed', error='Download failed after %d attempts' % attempts)
+    report(status='failed', error='Download failed after %d attempts: %s' % (attempts, err))
     return None
 
 
-def _download_youtube(url, vid, report):
+def _download_youtube(url, vid, report, check_control):
+    check_control()
     with yt_dlp.YoutubeDL({"quiet": True}) as ydl_probe:
         info = ydl_probe.extract_info(url, download=False)
         formats = info.get('formats', [])
@@ -178,6 +189,7 @@ def _download_youtube(url, vid, report):
     last_report = [0.0]
 
     def on_progress(d):
+        check_control()
         if d.get('status') != 'downloading':
             return
         now = time.monotonic()
@@ -207,8 +219,10 @@ def _download_youtube(url, vid, report):
             except OSError as e:
                 print("Could not remove", f, e)
 
+    err = 'unknown error'
     while attempts < 5:
         try:
+            check_control()
             print("Attempt %d" % attempts)
             remove_partials()
             with yt_dlp.YoutubeDL(ydl_opts) as ydl:
@@ -216,17 +230,21 @@ def _download_youtube(url, vid, report):
                 error_code = ydl.download(url)
                 print("Finished, error code:", repr(error_code))
             break
+        except (Cancelled, Paused):
+            remove_partials()
+            raise
         except Exception as e:
             print("Download failed: %r" % e)
             traceback.print_exc()
             attempts += 1
-            report(status='retrying', attempt=attempts + 1, error=str(e))
+            err = str(e) or repr(e)
+            report(status='retrying', attempt=attempts + 1, error=err)
             delay = 5 * attempts
             print("Another attempt in %ds..." % delay)
             time.sleep(delay)
     else:
         print("FAILURE")
-        report(status='failed', error='Download failed after %d attempts' % attempts)
+        report(status='failed', error='Download failed after %d attempts: %s' % (attempts, err))
         return None
 
     oldfn = _find_downloaded(vid)
@@ -251,7 +269,7 @@ def _fetch_cover(img, root, vid):
         return None
 
 
-def _convert(src, dest, cover, title, artist, album, genre, track):
+def _convert(src, dest, cover, title, artist, album, genre, track, check_control=None):
     meta = [
         '-metadata', 'title=%s' % title,
         '-metadata', 'artist=%s' % artist,
@@ -263,8 +281,6 @@ def _convert(src, dest, cover, title, artist, album, genre, track):
     meta += ['-metadata', 'track=%d' % track]
 
     if cover:
-        # The thumbnail is often served as WebP regardless of the URL; ID3
-        # cover art must be JPEG/PNG, so always transcode it.
         cmd = [
             'ffmpeg', '-y', '-i', src, '-i', cover,
             '-c:v', 'mjpeg',
@@ -276,18 +292,50 @@ def _convert(src, dest, cover, title, artist, album, genre, track):
     else:
         cmd = ['ffmpeg', '-y', '-i', src, '-map', '0:a', '-b:a', '128k'] + meta + [dest]
 
-    result = subprocess.run(cmd)
-    if result.returncode != 0:
-        print("ffmpeg failed with exit code", result.returncode)
-        try:
-            os.remove(dest)
-        except OSError:
-            pass
-        return False
-    return True
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    try:
+        while True:
+            try:
+                out, err = proc.communicate(timeout=1)
+                break
+            except subprocess.TimeoutExpired:
+                if check_control:
+                    try:
+                        check_control()
+                    except (Cancelled, Paused):
+                        proc.kill()
+                        proc.communicate()
+                        try:
+                            os.remove(dest)
+                        except OSError:
+                            pass
+                        raise
+        if proc.returncode != 0:
+            tail = ((err or out) or '').strip().splitlines()
+            tail = '\n'.join(tail[-25:]) if tail else 'no ffmpeg output'
+            print("ffmpeg failed with exit code", proc.returncode)
+            print(tail)
+            try:
+                os.remove(dest)
+            except OSError:
+                pass
+            return False, 'ffmpeg exit %d\n%s' % (proc.returncode, tail)
+        return True, ''
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.communicate()
 
 
-def download(pkg, progress=None, job_id=None):
+class Cancelled(Exception):
+    pass
+
+
+class Paused(Exception):
+    pass
+
+
+def download(pkg, progress=None, job_id=None, control=None):
     print("downloader here!")
     print("downloading", pkg)
 
@@ -298,6 +346,21 @@ def download(pkg, progress=None, job_id=None):
                 progress[job_id] = state
             except Exception as e:
                 print("Could not report progress:", repr(e))
+
+    def ctrl_state():
+        if control is None:
+            return 'run'
+        try:
+            return control.get(job_id, 'run')
+        except Exception:
+            return 'run'
+
+    def check_control():
+        state = ctrl_state()
+        if state == 'cancel':
+            raise Cancelled()
+        if state == 'pause':
+            raise Paused()
 
     vid = str(pkg.get('vid') or pkg.get('id') or '')
     src = None
@@ -319,15 +382,17 @@ def download(pkg, progress=None, job_id=None):
         print(artist, title, url)
         Path(root).mkdir(parents=True, exist_ok=True)
 
+        check_control()
         if direct:
-            src = _download_direct(url, vid, report)
+            src = _download_direct(url, vid, report, check_control)
         else:
-            src = _download_youtube(url, vid, report)
+            src = _download_youtube(url, vid, report, check_control)
         if not src:
             if progress is None or progress.get(job_id, {}).get('status') != 'failed':
                 report(status='failed', error='Download failed')
             return 'error'
 
+        check_control()
         report(status='converting', percent=100)
         newfn = os.path.join(root, title + '.mp3')
         print(repr(src), '->', repr(newfn))
@@ -336,9 +401,12 @@ def download(pkg, progress=None, job_id=None):
             print("Getting image")
             cover = _fetch_cover(img, root, vid)
 
+        check_control()
         print("Running ffmpeg")
-        if not _convert(src, newfn, cover, title, artist, album, genre, track):
-            report(status='failed', error='ffmpeg exited with an error')
+        ok, conv_err = _convert(src, newfn, cover, title, artist, album, genre, track, check_control)
+        if not ok:
+            err = 'ffmpeg failed for %s\nsrc=%s\ndest=%s\n%s' % (vid, src, newfn, conv_err)
+            report(status='failed', error=err)
             try:
                 os.remove(src)
             except OSError:
@@ -373,11 +441,29 @@ def download(pkg, progress=None, job_id=None):
 
         print("Success: %s (%s)" % (vid, title))
         return 'success'
+    except Cancelled:
+        report(status='cancelled', error='Cancelled by user')
+        for path in (src, cover):
+            if path:
+                try:
+                    os.remove(path)
+                except OSError:
+                    pass
+        return 'cancelled'
+    except Paused:
+        report(status='paused', error='Paused by user')
+        for path in (src, cover):
+            if path:
+                try:
+                    os.remove(path)
+                except OSError:
+                    pass
+        return 'paused'
     except Exception as e:
         print("Error downloading %s - error:" % vid)
         print(repr(e))
-        traceback.print_exc()
-        report(status='failed', error=str(e) or repr(e))
+        tb = traceback.format_exc()
+        report(status='failed', error='%s\n\n%s' % (str(e) or repr(e), tb))
         return 'error'
 
 

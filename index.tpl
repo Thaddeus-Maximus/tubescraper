@@ -191,7 +191,9 @@ table.data tr.excluded td:not(:first-child) { opacity: 0.4; }
 .pill.downloading,
 .pill.retrying    { color: var(--accent); }
 .pill.done        { color: var(--ok); }
-.pill.failed      { color: var(--err); cursor: help; }
+.pill.failed      { color: var(--err); }
+.pill.paused      { color: #d7a64b; }
+.pill.cancelled   { color: var(--muted); }
 
 .counts { display: flex; gap: 8px; }
 
@@ -211,6 +213,25 @@ table.data tr.excluded td:not(:first-child) { opacity: 0.4; }
 }
 .bar.done .fill   { background: var(--ok); }
 .bar.failed .fill { background: var(--err); }
+.bar.paused .fill { background: #d7a64b; }
+.bar.cancelled .fill { background: var(--muted); }
+
+.err-row td {
+    padding: 0 10px 10px;
+    border-bottom: 1px solid var(--border);
+    background: rgba(240, 108, 108, 0.06);
+}
+.err-detail {
+    margin: 0;
+    font: 0.75rem/1.4 ui-monospace, monospace;
+    color: var(--err);
+    white-space: pre-wrap;
+    word-break: break-word;
+    max-height: 12rem;
+    overflow: auto;
+}
+td.actions { white-space: nowrap; text-align: right; }
+td.actions button { margin-left: 6px; }
 .bar.busy .fill {
     width: 100% !important;
     background: repeating-linear-gradient(45deg, var(--info) 0 8px, transparent 8px 16px);
@@ -375,7 +396,7 @@ a.url:hover { text-decoration: underline; }
                     <th style="width: 22%">Progress</th>
                     <th class="num">Speed</th>
                     <th class="num">ETA</th>
-                    <th></th>
+                    <th style="width: 1%">Actions</th>
                 </tr>
             </thead>
             <tbody id="jobs_body"></tbody>
@@ -612,11 +633,27 @@ function renderJobs(jobs) {
     // Newest first
     for (const j of [...jobs].reverse()) {
         const busy = j.status === 'probing' || j.status === 'converting' || j.status === 'queued';
-        const pct = j.status === 'failed' ? 100 : (j.percent ?? 0);
+        const pct = ['failed', 'cancelled', 'paused'].includes(j.status) ? (j.percent ?? 100) : (j.percent ?? 0);
         const label = j.status === 'retrying' ? `retrying (${j.attempt})` : j.status;
-        const pill = el('span', { class: 'pill ' + j.status, title: j.error || '' }, label);
+        const pill = el('span', { class: 'pill ' + j.status }, label);
         const bar = el('div', { class: 'bar ' + (busy && j.status !== 'queued' ? 'busy' : j.status) },
             el('div', { class: 'fill', style: `width: ${j.status === 'queued' ? 0 : pct}%` }));
+
+        const actions = el('td', { class: 'actions' });
+        if (['failed', 'cancelled', 'paused'].includes(j.status)) {
+            actions.append(el('button', { class: 'ghost small', type: 'button', onclick: () => jobAction(`retry/${j.id}`, 'Retrying…') }, 'Retry'));
+        }
+        if (['queued', 'probing', 'downloading', 'retrying', 'converting'].includes(j.status)) {
+            actions.append(el('button', { class: 'ghost small', type: 'button', onclick: () => jobAction(`pause/${j.id}`, 'Paused') }, 'Pause'));
+        }
+        if (j.status === 'paused') {
+            actions.append(el('button', { class: 'ghost small', type: 'button', onclick: () => jobAction(`resume/${j.id}`, 'Resuming…') }, 'Resume'));
+        }
+        if (['queued', 'probing', 'downloading', 'retrying', 'converting', 'paused'].includes(j.status)) {
+            actions.append(el('button', { class: 'ghost small', type: 'button', onclick: () => jobAction(`cancel/${j.id}`, 'Cancelled') }, 'Cancel'));
+        }
+        actions.append(el('button', { class: 'ghost small', type: 'button', onclick: () => jobAction(`remove/${j.id}`, 'Removed') }, 'Remove'));
+
         body.append(el('tr', {},
             el('td', {}, j.title, el('div', { class: 'mono' }, j.vid)),
             el('td', {}, j.artist, el('div', { class: 'sub' }, j.album)),
@@ -624,9 +661,13 @@ function renderJobs(jobs) {
             el('td', {}, bar),
             el('td', { class: 'num' }, j.status === 'downloading' ? fmtSpeed(j.speed) : ''),
             el('td', { class: 'num' }, j.status === 'downloading' ? fmtEta(j.eta) : ''),
-            el('td', { class: 'num' }, j.status === 'failed'
-                ? el('button', { class: 'ghost small', type: 'button', onclick: () => retry(`retry/${j.id}`) }, 'Retry')
-                : '')));
+            actions));
+
+        if (j.error) {
+            body.append(el('tr', { class: 'err-row' },
+                el('td', { colSpan: 7 },
+                    el('pre', { class: 'err-detail' }, j.error))));
+        }
     }
 
     const counts = $('counts');
@@ -634,12 +675,26 @@ function renderJobs(jobs) {
     const active = jobs.filter(j => ACTIVE.includes(j.status)).length;
     const done   = jobs.filter(j => j.status === 'done').length;
     const failed = jobs.filter(j => j.status === 'failed').length;
-    if (active) counts.append(el('span', { class: 'pill downloading' }, `${active} active`));
+    const paused = jobs.filter(j => j.status === 'paused').length;
+    if (active - paused > 0) counts.append(el('span', { class: 'pill downloading' }, `${active - paused} active`));
+    if (paused) counts.append(el('span', { class: 'pill paused' }, `${paused} paused`));
     if (done)   counts.append(el('span', { class: 'pill done' }, `${done} done`));
     if (failed) counts.append(el('span', { class: 'pill failed' }, `${failed} failed`));
-    $('clear_btn').disabled = !(done + failed);
+    const cancelled = jobs.filter(j => j.status === 'cancelled').length;
+    if (cancelled) counts.append(el('span', { class: 'pill cancelled' }, `${cancelled} cancelled`));
+    $('clear_btn').disabled = !(done + failed + cancelled);
     $('retry_all_btn').disabled = !failed;
     return active;
+}
+
+async function jobAction(path, msg) {
+    try {
+        await postForm(path, new FormData());
+        if (msg) toast(msg);
+    } catch (err) {
+        toast('Error: ' + err.message);
+    }
+    poll();
 }
 
 async function retry(path) {

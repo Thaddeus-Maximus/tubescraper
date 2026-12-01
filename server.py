@@ -37,6 +37,7 @@ if getattr(config, 'auth_enabled', False):
 pool     = multiprocessing.Pool(8)
 manager  = multiprocessing.Manager()
 progress = manager.dict()   # job id -> live state, written by downloader workers
+control  = manager.dict()   # job id -> 'run' | 'pause' | 'cancel'
 jobs     = []               # [{'id', 'pkg', 'result'}] in submission order
 job_ids  = itertools.count(1)
 
@@ -58,9 +59,10 @@ def on_job_done(job, result):
             traceback.print_exc()
 
 def submit(job):
+    control[job['id']] = 'run'
     progress[job['id']] = {'status': 'queued'}
     job['result'] = pool.apply_async(
-        downloader.download, (job['pkg'], progress, job['id']),
+        downloader.download, (job['pkg'], progress, job['id'], control),
         callback=lambda res, job=job: on_job_done(job, res))
 
 def enqueue(pkg):
@@ -103,10 +105,17 @@ def get_downloads():
     for job in jobs:
         state = dict(snapshot.get(job['id'], {}))
         if job['result'].ready():
-            ok = job['result'].get() == 'success'
-            state['status'] = 'done' if ok else 'failed'
-            if ok:
+            result = job['result'].get()
+            if result == 'success':
+                state['status'] = 'done'
                 state['percent'] = 100
+            elif result == 'cancelled':
+                state['status'] = 'cancelled'
+            elif result == 'paused':
+                state['status'] = 'paused'
+            elif state.get('status') != 'cancelled':
+                state['status'] = 'failed'
+        state['ctrl'] = control.get(job['id'], 'run')
         pkg = job['pkg']
         out.append(dict(state, id=job['id'], title=pkg['title'], artist=pkg['artist'],
                         album=pkg['album'], vid=pkg['vid']))
@@ -118,6 +127,11 @@ def clear_finished():
         if job['result'].ready():
             jobs.remove(job)
             progress.pop(job['id'], None)
+            control.pop(job['id'], None)
+        elif (progress.get(job['id'], {}) or {}).get('status') == 'cancelled':
+            jobs.remove(job)
+            progress.pop(job['id'], None)
+            control.pop(job['id'], None)
     return json_response({'ok': True})
 
 # Retries resubmit the same pkg under the same job id, so the row stays put.
@@ -126,12 +140,74 @@ def retry(job_id):
     job = next((j for j in jobs if j['id'] == job_id), None)
     if job is None:
         return json_response({'error': 'no such job'}, 404)
-    if not is_failed(job):
-        return json_response({'error': 'job has not failed'}, 400)
     with pending_lock:
         pending.add(job['pkg'].get('vid'))
     submit(job)
     return json_response({'queued': 1})
+
+@post('/pause/<job_id:int>')
+def pause(job_id):
+    job = next((j for j in jobs if j['id'] == job_id), None)
+    if job is None:
+        return json_response({'error': 'no such job'}, 404)
+    control[job_id] = 'pause'
+    state = dict(progress.get(job_id, {}))
+    if state.get('status') == 'queued':
+        state['status'] = 'paused'
+        progress[job_id] = state
+    return json_response({'ok': True})
+
+@post('/resume/<job_id:int>')
+def resume(job_id):
+    job = next((j for j in jobs if j['id'] == job_id), None)
+    if job is None:
+        return json_response({'error': 'no such job'}, 404)
+    state = dict(progress.get(job_id, {}))
+    if job['result'].ready():
+        with pending_lock:
+            pending.add(job['pkg'].get('vid'))
+        submit(job)
+        return json_response({'ok': True, 'queued': 1})
+    control[job_id] = 'run'
+    if state.get('status') == 'paused':
+        state['status'] = 'queued'
+        progress[job_id] = state
+    return json_response({'ok': True})
+
+@post('/cancel/<job_id:int>')
+def cancel(job_id):
+    job = next((j for j in jobs if j['id'] == job_id), None)
+    if job is None:
+        return json_response({'error': 'no such job'}, 404)
+    control[job_id] = 'cancel'
+    state = dict(progress.get(job_id, {}))
+    if state.get('status') == 'queued':
+        state['status'] = 'cancelled'
+        progress[job_id] = state
+    with pending_lock:
+        pending.discard(job['pkg'].get('vid'))
+    return json_response({'ok': True})
+
+@post('/remove/<job_id:int>')
+def remove(job_id):
+    job = next((j for j in jobs if j['id'] == job_id), None)
+    if job is None:
+        return json_response({'error': 'no such job'}, 404)
+    control[job_id] = 'cancel'
+    if not job['result'].ready():
+        # Let the worker see cancel; remove after it reports back.
+        state = dict(progress.get(job_id, {}))
+        state['status'] = 'cancelled'
+        progress[job_id] = state
+        with pending_lock:
+            pending.discard(job['pkg'].get('vid'))
+        return json_response({'ok': True, 'pending': True})
+    jobs.remove(job)
+    progress.pop(job_id, None)
+    control.pop(job_id, None)
+    with pending_lock:
+        pending.discard(job['pkg'].get('vid'))
+    return json_response({'ok': True})
 
 @post('/retry_failed')
 def retry_failed():
