@@ -133,6 +133,20 @@ ul.tracks .num { width: 1.6em; text-align: right; color: var(--muted); font-vari
 ul.tracks li.playing .num { color: var(--accent); }
 ul.tracks .name { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 ul.tracks .size { color: var(--muted); font-size: 0.8rem; white-space: nowrap; }
+.icon-btn {
+    font: inherit;
+    font-size: 0.75rem;
+    color: var(--muted);
+    background: transparent;
+    border: 1px solid transparent;
+    border-radius: 5px;
+    padding: 2px 8px;
+    cursor: pointer;
+}
+.icon-btn:hover { color: var(--err); border-color: var(--border); background: rgba(240,108,108,.08); }
+details.album > summary .icon-btn { margin-left: auto; }
+details.artist > summary { display: flex; align-items: center; gap: 8px; }
+details.artist > summary .name { flex: 1; }
 
 .player {
     position: fixed;
@@ -238,12 +252,21 @@ function render(artists) {
 
     for (const artist of artists) {
         const details = el('details', { class: 'artist', open: true });
-        details.append(el('summary', {}, artist.name));
+        const artistPath = artist.name === 'Unsorted' ? '' : artist.name;
+        const artistSummary = el('summary', {}, el('span', { class: 'name' }, artist.name));
+        if (artistPath) {
+            artistSummary.append(el('button', {
+                class: 'icon-btn', type: 'button', title: 'Delete artist folder',
+                onclick: e => { e.preventDefault(); e.stopPropagation(); deletePath(artistPath, 'artist folder “' + artist.name + '” and all its albums'); }
+            }, 'Delete'));
+        }
+        details.append(artistSummary);
 
         const body = el('div', { class: 'artist-body' });
         for (const album of artist.albums) {
             total += album.tracks.length;
             const ad = el('details', { class: 'album', open: true });
+            const albumPath = artist.name === 'Unsorted' ? '' : (artist.name + '/' + album.name);
             const summary = el('summary', {},
                 el('span', { class: 'caret' }, '▸'),
                 album.img
@@ -251,6 +274,12 @@ function render(artists) {
                     : el('div', { class: 'cover blank' }),
                 el('span', {}, album.name),
                 el('span', { class: 'count' }, `${album.tracks.length} track${album.tracks.length === 1 ? '' : 's'}`));
+            if (albumPath) {
+                summary.append(el('button', {
+                    class: 'icon-btn', type: 'button', title: 'Delete album folder',
+                    onclick: e => { e.preventDefault(); e.stopPropagation(); deletePath(albumPath, 'album “' + album.name + '” and all its tracks'); }
+                }, 'Delete'));
+            }
             ad.append(summary);
 
             const ul = el('ul', { class: 'tracks' });
@@ -258,7 +287,11 @@ function render(artists) {
                 const li = el('li', { title: track.file },
                     el('span', { class: 'num' }, String(i + 1)),
                     el('span', { class: 'name' }, track.name),
-                    el('span', { class: 'size' }, fmtSize(track.size)));
+                    el('span', { class: 'size' }, fmtSize(track.size)),
+                    el('button', {
+                        class: 'icon-btn', type: 'button', title: 'Delete track',
+                        onclick: e => { e.stopPropagation(); deletePath(track.file, 'track “' + track.name + '”'); }
+                    }, 'Delete'));
                 li.addEventListener('click', () => {
                     play(album, artist.name, i);
                 });
@@ -331,6 +364,21 @@ $('next').addEventListener('click', () => {
 $('audio').addEventListener('error', () => {
     if ($('audio').src) $('np_sub').textContent = 'Could not load this file';
 });
+
+async function deletePath(path, label) {
+    if (!confirm('Delete ' + label + '?\n\nThis removes files from disk.')) return;
+    try {
+        const fd = new FormData();
+        fd.append('path', path);
+        const r = await fetch(api('api/library/delete'), { method: 'POST', body: fd });
+        let body = {};
+        try { body = await r.json(); } catch (e) {}
+        if (!r.ok) throw new Error(body.error || r.status + ' ' + r.statusText);
+        await init();
+    } catch (e) {
+        alert('Delete failed: ' + e.message);
+    }
+}
 
 async function init() {
     try {

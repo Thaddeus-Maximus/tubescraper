@@ -8,6 +8,7 @@ import os
 import hmac
 import itertools
 import multiprocessing
+import shutil
 import threading
 import time
 import traceback
@@ -498,6 +499,55 @@ def api_library():
             {'name': 'Unsorted', 'img': None, 'tracks': loose}]})
 
     return json_response({'artists': artists})
+
+
+def _library_target(path):
+    rel = (path or '').replace('\\', '/').strip('/')
+    if not rel:
+        abort(400, 'Missing path')
+    full = os.path.realpath(os.path.join(library_location, rel))
+    if not inside_library(full):
+        abort(403, 'Outside library')
+    if os.path.realpath(full) == os.path.realpath(library_location):
+        abort(403, 'Cannot delete library root')
+    return full, rel
+
+
+@post('/api/library/delete')
+def api_library_delete():
+    path = request.forms.getunicode('path')
+    full, rel = _library_target(path)
+    if not os.path.exists(full):
+        abort(404, 'Not found')
+
+    # Remove matching remembered auto-download entries so deleted files can be
+    # requeued later if the source is checked again.
+    with autosync._lock:
+        state = autosync.load_state()
+        downloaded = state.get('downloaded', {})
+        prefix = rel.rstrip('/') + '/'
+        removed_ids = [vid for vid, meta in list(downloaded.items())
+                       if meta.get('path') == rel or str(meta.get('path', '')).startswith(prefix)]
+        for vid in removed_ids:
+            downloaded.pop(vid, None)
+        if removed_ids:
+            autosync.save_state(state)
+
+    if os.path.isdir(full):
+        shutil.rmtree(full)
+    else:
+        os.remove(full)
+
+    parent = os.path.dirname(full)
+    lib_root = os.path.realpath(library_location)
+    while os.path.commonpath([lib_root, parent]) == lib_root and parent != lib_root:
+        try:
+            os.rmdir(parent)
+        except OSError:
+            break
+        parent = os.path.dirname(parent)
+
+    return json_response({'ok': True, 'path': rel, 'forgotten': len(removed_ids)})
 
 
 @route('/media/<path:path>')

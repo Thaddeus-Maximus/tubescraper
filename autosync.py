@@ -416,6 +416,17 @@ def fetch_podcast(source):
 # Planning
 # ---------------------------------------------------------------------------
 
+def _resolve_existing_dir(parent, name):
+    """Reuse an existing directory with the same name case-insensitively."""
+    try:
+        for existing in os.listdir(parent):
+            if existing.lower() == name.lower() and os.path.isdir(os.path.join(parent, existing)):
+                return existing
+    except OSError:
+        pass
+    return name
+
+
 def _count_tracks(root):
     try:
         names = os.listdir(root)
@@ -446,8 +457,9 @@ def plan(skip_ids=None):
             continue
 
         result['seen'] = len(entries)
-        artist = safe_name(source.get('artist'), 'Unknown Artist')
-        album = safe_name(source.get('album') or artist, 'Unknown Album')
+        artist = _resolve_existing_dir(library_location, safe_name(source.get('artist'), 'Unknown Artist'))
+        album = _resolve_existing_dir(os.path.join(library_location, artist),
+                                      safe_name(source.get('album') or artist, 'Unknown Album'))
         genre = safe_name(source.get('genre'), 'unspecified')
         root = os.path.join(library_location, artist, album)
 
