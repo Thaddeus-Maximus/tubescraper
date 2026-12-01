@@ -167,9 +167,26 @@ def _download_youtube(url, vid, report, check_control):
                          if f.get('vcodec') == 'none' and f.get('acodec') not in (None, 'none')]
         if not audio_formats:
             audio_formats = formats
-        audio_formats.sort(key=lambda f: f.get('abr') or f.get('tbr') or 0, reverse=True)
+
+        def audio_rank(f):
+            note = (f.get('format_note') or '').lower()
+            lang = (f.get('language') or '').lower()
+            orig = (info.get('language') or '').lower()
+            pref = f.get('language_preference')
+            pref = pref if isinstance(pref, (int, float)) else -9999
+            is_original = ('original' in note) or (pref > 0) or (lang and orig and lang == orig)
+            is_dub = ('dubbed' in note) or ('descriptive' in note)
+            # Prefer original track, then non-dub, then higher language pref, then bitrate.
+            return (1 if is_original else 0,
+                    0 if is_dub else 1,
+                    pref,
+                    f.get('abr') or f.get('tbr') or 0)
+
+        audio_formats.sort(key=audio_rank, reverse=True)
         fmt = audio_formats[0]['format_id'] if audio_formats else 'bestaudio/best'
-        print("Selected format:", fmt)
+        chosen = audio_formats[0] if audio_formats else {}
+        print("Selected format:", fmt, chosen.get('language'), chosen.get('format_note'))
+
 
     attempts = 0
     ydl_opts = {
