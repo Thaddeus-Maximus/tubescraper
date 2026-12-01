@@ -85,13 +85,12 @@ def _find_downloaded(vid):
     except OSError:
         return None
     for name in names:
-        if not name.startswith(vid + '.'):
-            continue
-        if name.endswith(('.part', '.ytdl', '.temp')):
-            continue
-        full = os.path.join(library_location, name)
-        if os.path.isfile(full):
-            return full
+        if name == vid or name.startswith(vid + '.'):
+            if name.endswith(('.part', '.ytdl', '.temp')):
+                continue
+            full = os.path.join(library_location, name)
+            if os.path.isfile(full):
+                return full
     return None
 
 
